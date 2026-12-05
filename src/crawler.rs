@@ -131,13 +131,20 @@ impl Crawler {
     }
 
     /// 执行一轮增量抓取：取本轮到期的 N 名玩家，并发拉 battlelog 后串行入库。
+    ///
+    /// `hot_tier` 为 `Some(t)` 时只抓段位 >= t 的玩家（热玩家模式），
+    /// 刷新窗口由调用方通过 `Db::set_crawl_refresh_secs` 调短。
     pub async fn crawl_once(
         self: &Arc<Self>,
         db: &mut Db,
         limit: usize,
         filter: &IngestFilter,
+        hot_tier: Option<i64>,
     ) -> Result<CrawlReport> {
-        let batch = db.next_crawl_batch(limit)?;
+        let batch = match hot_tier {
+            Some(t) => db.next_hot_batch(limit, t)?,
+            None => db.next_crawl_batch(limit)?,
+        };
         if batch.is_empty() {
             let stats = db.stats()?;
             if stats.players == 0 {
@@ -157,7 +164,12 @@ impl Crawler {
             requested: batch.len(),
             ..Default::default()
         };
-        info!(count = batch.len(), base = %self.base, "开始抓取 battlelog");
+        info!(
+            count = batch.len(),
+            hot_tier = ?hot_tier,
+            base = %self.base,
+            "开始抓取 battlelog"
+        );
 
         // 并发阶段：每个玩家一个任务，实际并发由信号量约束
         let mut set: JoinSet<(String, Result<FetchOutcome<BattleLog>>)> = JoinSet::new();
@@ -622,7 +634,10 @@ mod tests {
             db.set_player_tier(tag, 22).unwrap();
         }
 
-        let report = crawler.crawl_once(&mut db, 10, &test_filter()).await.unwrap();
+        let report = crawler
+            .crawl_once(&mut db, 10, &test_filter(), None)
+            .await
+            .unwrap();
         assert_eq!(report.requested, 5);
         assert_eq!(report.fetched, 2, "200 空日志 + 全被过滤的日志都算 fetched");
         assert_eq!(report.not_found, 1);
@@ -653,7 +668,10 @@ mod tests {
         );
 
         // 第二轮：只有临时失败的玩家还在队列里
-        let report2 = crawler.crawl_once(&mut db, 10, &test_filter()).await.unwrap();
+        let report2 = crawler
+            .crawl_once(&mut db, 10, &test_filter(), None)
+            .await
+            .unwrap();
         assert_eq!(report2.requested, 1, "已推进状态的玩家不应再被拉取");
         assert_eq!(report2.failed, 1);
     }
@@ -689,7 +707,7 @@ mod tests {
         db.enqueue_players(["#A", "#B"]).unwrap();
 
         let err = crawler
-            .crawl_once(&mut db, 10, &test_filter())
+            .crawl_once(&mut db, 10, &test_filter(), None)
             .await
             .expect_err("401 必须中止整轮而不是逐个失败");
         assert!(

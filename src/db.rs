@@ -261,6 +261,32 @@ impl Db {
         Ok(out)
     }
 
+    /// 热玩家批次：只从段位 >= `min_tier` 的玩家中取到期者。
+    ///
+    /// 与 [`Self::next_crawl_batch`] 共用刷新窗口，只是额外按段位过滤。
+    /// 调用方通常会把窗口调短（如 60 分钟），用于新英雄上线后快速刷新
+    /// 高段位活跃玩家；`battle_hash` 去重保证重复抓不会重复入库。
+    pub fn next_hot_batch(&self, limit: usize, min_tier: i64) -> Result<Vec<String>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let cutoff = Utc::now().timestamp() - self.crawl_refresh_secs;
+        let mut stmt = self.conn.prepare(
+            "SELECT tag FROM players
+              WHERE tier >= ?3 AND (last_crawled_at = 0 OR last_crawled_at <= ?2)
+              ORDER BY last_crawled_at ASC, tier DESC, tag ASC
+              LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64, cutoff, min_tier], |row| {
+            row.get::<_, String>(0)
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     /// 标记玩家最近一次抓取时间（Unix 秒）。
     ///
     /// 单条 UPDATE，语句级原子。**所有拿到 HTTP 响应的结局都必须调用它**——
@@ -854,6 +880,24 @@ mod tests {
         assert_eq!(
             db.next_crawl_batch(3).unwrap(),
             vec!["#HIGH".to_string(), "#MID".to_string(), "#LOW".to_string()]
+        );
+    }
+
+    #[test]
+    fn hot_batch_only_returns_high_tier_players() {
+        let mut db = Db::open_in_memory().unwrap();
+        db.enqueue_players(["#LOW", "#MID", "#HIGH"]).unwrap();
+        db.set_player_tier("#LOW", 5).unwrap();
+        db.set_player_tier("#MID", 18).unwrap();
+        db.set_player_tier("#HIGH", 21).unwrap();
+
+        assert_eq!(
+            db.next_hot_batch(10, 19).unwrap(),
+            vec!["#HIGH".to_string()]
+        );
+        assert_eq!(
+            db.next_hot_batch(10, 18).unwrap(),
+            vec!["#HIGH".to_string(), "#MID".to_string()]
         );
     }
 

@@ -55,6 +55,15 @@ enum Cmd {
         /// 种子排行榜的取数上限（最大 200）
         #[arg(long, default_value_t = 200, value_name = "N")]
         seed_limit: usize,
+        /// 热玩家模式：只抓段位 >= --hot-tier 的玩家，配合短刷新窗口快速取新对局
+        #[arg(long)]
+        hot: bool,
+        /// 热玩家最低段位（1~22），默认 19
+        #[arg(long, default_value_t = 19, value_name = "N")]
+        hot_tier: i64,
+        /// 热玩家刷新窗口（分钟），默认 60；0 表示每轮都可重抓
+        #[arg(long, default_value_t = 60, value_name = "N")]
+        hot_refresh_minutes: i64,
     },
     /// 生成模拟排位对局（无需 API Key）
     Mock {
@@ -114,7 +123,18 @@ fn run(command: Cmd, pretty: bool) -> Result<()> {
             limit,
             seed,
             seed_limit,
-        } => cmd_crawl(&cfg, limit.unwrap_or(cfg.crawl_limit), seed, seed_limit),
+            hot,
+            hot_tier,
+            hot_refresh_minutes,
+        } => cmd_crawl(
+            &cfg,
+            limit.unwrap_or(cfg.crawl_limit),
+            seed,
+            seed_limit,
+            hot,
+            hot_tier,
+            hot_refresh_minutes,
+        ),
         Cmd::Mock { count, seed, keep } => cmd_mock(&cfg, count, seed, keep),
         Cmd::Analyze { regression } => cmd_analyze(&cfg, pretty, regression.as_deref()),
         Cmd::Push { message } => cmd_push(&cfg, message.as_deref()),
@@ -125,15 +145,35 @@ fn run(command: Cmd, pretty: bool) -> Result<()> {
 // crawl
 // ---------------------------------------------------------------------------
 
-fn cmd_crawl(cfg: &Config, limit: usize, seed: bool, seed_limit: usize) -> Result<()> {
+fn cmd_crawl(
+    cfg: &Config,
+    limit: usize,
+    seed: bool,
+    seed_limit: usize,
+    hot: bool,
+    hot_tier: i64,
+    hot_refresh_minutes: i64,
+) -> Result<()> {
     if limit == 0 {
         bail!("--limit 必须大于 0");
+    }
+    if hot && !(1..=22).contains(&hot_tier) {
+        bail!("--hot-tier 应在 1~22 之间，当前为 {hot_tier}");
+    }
+    if hot && hot_refresh_minutes < 0 {
+        bail!("--hot-refresh-minutes 不能为负数");
     }
 
     let runtime = tokio::runtime::Runtime::new().context("创建 Tokio 运行时失败")?;
     let mut db = Db::open(&cfg.database_path)?;
-    // 已抓取玩家的重新排队间隔：0 表示每轮都可重抓
-    db.set_crawl_refresh_secs(cfg.crawl_refresh_hours.saturating_mul(3600));
+    // 已抓取玩家的重新排队间隔：0 表示每轮都可重抓。
+    // 热玩家模式用独立的短窗口，避免被常规队列的 6h 窗口拖住。
+    let refresh_secs = if hot {
+        hot_refresh_minutes.saturating_mul(60)
+    } else {
+        cfg.crawl_refresh_hours.saturating_mul(3600)
+    };
+    db.set_crawl_refresh_secs(refresh_secs);
     let filter = IngestFilter::from(cfg);
 
     runtime.block_on(async {
@@ -141,7 +181,9 @@ fn cmd_crawl(cfg: &Config, limit: usize, seed: bool, seed_limit: usize) -> Resul
         if seed {
             crawler.seed_rankings(&mut db, seed_limit).await?;
         }
-        let report = crawler.crawl_once(&mut db, limit, &filter).await?;
+        let report = crawler
+            .crawl_once(&mut db, limit, &filter, hot.then_some(hot_tier))
+            .await?;
         let stats = db.stats()?;
         println!(
             "抓取完成：请求 {} / 成功 {} / 不存在 {} / 被拒 {} / 新对局 {} / 重复 {} / 过滤 {} / 失败 {}",
@@ -155,13 +197,14 @@ fn cmd_crawl(cfg: &Config, limit: usize, seed: bool, seed_limit: usize) -> Resul
             report.failed
         );
         println!(
-            "库内合计：{} 场对局 / {} 张地图 / {} 名玩家（从未抓取 {} / 本轮可抓 {} / 刷新间隔 {}h）",
+            "库内合计：{} 场对局 / {} 张地图 / {} 名玩家（从未抓取 {} / 本轮可抓 {} / 刷新间隔 {}s{}）",
             stats.battles,
             stats.maps,
             stats.players,
             stats.pending_players,
             stats.due_players,
-            cfg.crawl_refresh_hours
+            refresh_secs,
+            if hot { " / 热玩家模式" } else { "" }
         );
         Ok::<(), anyhow::Error>(())
     })
