@@ -41,6 +41,11 @@ const BACKOFF_BASE_MS: u64 = 500;
 const BACKOFF_MAX_MS: u64 = 30_000;
 /// 全局排行榜单页上限（Supercell 限制）。
 const RANKING_PAGE_LIMIT: usize = 200;
+/// 每处理多少个玩家提交一次写事务。
+///
+/// 一条新对局会连带 brawlers / players 的多条写入，逐条 autocommit 时
+/// 一轮 4000 个玩家要几万次 WAL 提交；按批提交能把这部分开销压掉一个量级。
+const COMMIT_EVERY: usize = 200;
 
 /// 一轮抓取的统计。
 #[derive(Debug, Clone, Copy, Default)]
@@ -132,8 +137,10 @@ impl Crawler {
 
     /// 执行一轮增量抓取：取本轮到期的 N 名玩家，并发拉 battlelog 后串行入库。
     ///
-    /// `hot_tier` 为 `Some(t)` 时只抓段位 >= t 的玩家（热玩家模式），
-    /// 刷新窗口由调用方通过 `Db::set_crawl_refresh_secs` 调短。
+    /// 到期时间由每个玩家自己的 `next_due_at` 决定（见 [`crate::db::Schedule`]），
+    /// 所以「热玩家」不再需要单独一轮：高段位玩家的间隔天生更短。
+    ///
+    /// `hot_tier` 为 `Some(t)` 时只抓段位 >= t 的玩家（手工模式）。
     pub async fn crawl_once(
         self: &Arc<Self>,
         db: &mut Db,
@@ -153,8 +160,9 @@ impl Crawler {
                 info!(
                     players = stats.players,
                     pending = stats.pending_players,
-                    refresh_secs = db.crawl_refresh_secs(),
-                    "没有到期玩家：全部仍在刷新间隔内，等待下一轮"
+                    base_secs = db.schedule().base_secs,
+                    hot_secs = db.schedule().hot_secs,
+                    "没有到期玩家：全部仍在各自的刷新窗口内，等待下一轮"
                 );
             }
             return Ok(CrawlReport::default());
@@ -186,8 +194,11 @@ impl Crawler {
         // 串行阶段：写库。now 在本轮开始时取一次，保证同一轮的标记时间可比。
         let now = Utc::now().timestamp();
         let mut fatal: Option<anyhow::Error> = None;
+        let mut processed = 0usize;
+        db.begin_batch()?;
 
         while let Some(joined) = set.join_next().await {
+            processed += 1;
             let (tag, outcome) = match joined {
                 Ok(pair) => pair,
                 Err(join_err) => {
@@ -203,11 +214,16 @@ impl Crawler {
                 Ok(FetchOutcome::Body(log)) => {
                     report.fetched += 1;
                     let mut ingest_ok = true;
+                    // 本局新增的对局数：>0 说明玩家还在打，0 说明沉默，用于退避
+                    let mut player_new = 0usize;
                     // battlelog 是「最新在前」，倒序处理让最后写入的 players.tier
                     // 来自该玩家最新的一场对局（set_player_tier 是覆盖写）
                     for item in log.items.iter().rev() {
                         match db.ingest_battle(item, &tag, filter) {
-                            Ok(IngestOutcome::Inserted(_)) => report.inserted += 1,
+                            Ok(IngestOutcome::Inserted(_)) => {
+                                report.inserted += 1;
+                                player_new += 1;
+                            }
                             Ok(IngestOutcome::Duplicate) => report.duplicates += 1,
                             Ok(IngestOutcome::Filtered(reason)) => {
                                 debug!(tag = %tag, reason = reason.as_str(), "对局被过滤");
@@ -222,14 +238,16 @@ impl Crawler {
                         }
                     }
                     if ingest_ok {
-                        db.mark_crawled(&tag, now)?;
+                        db.mark_crawled(&tag, now, player_new)?;
                     }
                 }
                 // 404：玩家不存在或无 battlelog，标记后不再反复重试
                 Ok(FetchOutcome::NotFound) => {
                     report.not_found += 1;
                     warn!(tag = %tag, "玩家不存在或无对局记录");
-                    db.mark_crawled(&tag, now)?;
+                    // 先存一份死号快照（含最后已知段位），再推进调度状态
+                    db.record_dead_tag(&tag, now)?;
+                    db.mark_crawled(&tag, now, 0)?;
                 }
                 // 其它 4xx：服务端已明确拒绝，重试只会继续失败，同样标记
                 Ok(FetchOutcome::Rejected(status)) => {
@@ -239,7 +257,7 @@ impl Crawler {
                         status = status.as_u16(),
                         "请求被服务端拒绝（非临时错误），标记为已抓取"
                     );
-                    db.mark_crawled(&tag, now)?;
+                    db.mark_crawled(&tag, now, 0)?;
                 }
                 // 临时失败：不写时间戳，下一轮保留重试
                 Err(err) => {
@@ -251,7 +269,14 @@ impl Crawler {
                     warn!(tag = %tag, error = %err, "抓取失败（临时错误，保留待重试）");
                 }
             }
+
+            if processed % COMMIT_EVERY == 0 {
+                db.commit_batch()?;
+                db.begin_batch()?;
+            }
         }
+
+        db.commit_batch()?;
 
         if let Some(err) = fatal {
             return Err(err);

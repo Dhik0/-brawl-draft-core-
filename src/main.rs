@@ -13,7 +13,7 @@ use anyhow::{bail, Context, Result};
 use brawl_draft_core::analyzer::{self, analyze_with_regression, AnalyzeOptions};
 use brawl_draft_core::config::Config;
 use brawl_draft_core::crawler::Crawler;
-use brawl_draft_core::db::{mock, Db, IngestFilter};
+use brawl_draft_core::db::{mock, Db, IngestFilter, Schedule, DEFAULT_MAX_MISS};
 use brawl_draft_core::models::output::{PickOrder, RolesConfig};
 use brawl_draft_core::publisher;
 use brawl_draft_core::regression::RegressionMatchups;
@@ -166,14 +166,15 @@ fn cmd_crawl(
 
     let runtime = tokio::runtime::Runtime::new().context("创建 Tokio 运行时失败")?;
     let mut db = Db::open(&cfg.database_path)?;
-    // 已抓取玩家的重新排队间隔：0 表示每轮都可重抓。
-    // 热玩家模式用独立的短窗口，避免被常规队列的 6h 窗口拖住。
-    let refresh_secs = if hot {
-        hot_refresh_minutes.saturating_mul(60)
-    } else {
-        cfg.crawl_refresh_hours.saturating_mul(3600)
+    // 刷新窗口按玩家落库（next_due_at）：高段位短、沉默玩家成倍退避，
+    // 所以不再需要「热玩家轮 / 常规轮」交替，一个队列就能同时表达两种节奏。
+    let schedule = Schedule {
+        base_secs: cfg.crawl_refresh_hours.saturating_mul(3600),
+        hot_secs: hot_refresh_minutes.saturating_mul(60),
+        hot_tier,
+        max_miss: DEFAULT_MAX_MISS,
     };
-    db.set_crawl_refresh_secs(refresh_secs);
+    db.set_schedule(schedule)?;
     let filter = IngestFilter::from(cfg);
 
     runtime.block_on(async {
@@ -197,15 +198,22 @@ fn cmd_crawl(
             report.failed
         );
         println!(
-            "库内合计：{} 场对局 / {} 张地图 / {} 名玩家（从未抓取 {} / 本轮可抓 {} / 刷新间隔 {}s{}）",
+            "库内合计：{} 场对局 / {} 张地图 / {} 名玩家（从未抓取 {} / 本轮可抓 {} / 死号 {} / 常规 {}s / 高段位 {}s@tier{}）",
             stats.battles,
             stats.maps,
             stats.players,
             stats.pending_players,
             stats.due_players,
-            refresh_secs,
-            if hot { " / 热玩家模式" } else { "" }
+            stats.dead_tags,
+            schedule.base_secs,
+            schedule.hot_secs,
+            schedule.hot_tier,
         );
+        if report.requested == 0 {
+            // 全部玩家都在各自的窗口内：交给外壳脚本 sleep，避免进程空转。
+            println!("队列暂无到期玩家，退出码 2 表示「本轮无活可干」");
+            std::process::exit(2);
+        }
         Ok::<(), anyhow::Error>(())
     })
 }

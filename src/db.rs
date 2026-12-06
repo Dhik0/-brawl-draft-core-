@@ -22,7 +22,9 @@ const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS players (
     tag             TEXT PRIMARY KEY,
     tier            INTEGER NOT NULL DEFAULT 0,
-    last_crawled_at INTEGER NOT NULL DEFAULT 0
+    last_crawled_at INTEGER NOT NULL DEFAULT 0,
+    next_due_at     INTEGER NOT NULL DEFAULT 0,
+    miss            INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS battles (
@@ -39,6 +41,35 @@ CREATE TABLE IF NOT EXISTS brawlers (
     id   INTEGER PRIMARY KEY,
     name TEXT NOT NULL
 );
+
+-- 地图字典：维护去重后的地图集合，stats 里数它就行（26 行），
+-- 不必每轮对 1000 万行的 battles 做 COUNT(DISTINCT)。
+CREATE TABLE IF NOT EXISTS battle_maps (
+    map_name TEXT PRIMARY KEY
+);
+
+-- 404 过的 tag 存档：API 只回 404，不区分「删号 / 永久封 / 临时封」，
+-- 把最后已知段位留下来，才能事后看分布（高段位扎堆 → 更像封号）。
+-- 只是观测表，不参与调度；玩家本身仍留在 players 里按退避回访。
+CREATE TABLE IF NOT EXISTS dead_tags (
+    tag           TEXT PRIMARY KEY,
+    last_tier     INTEGER NOT NULL DEFAULT 0,
+    first_seen_at INTEGER NOT NULL,
+    last_seen_at  INTEGER NOT NULL,
+    hits          INTEGER NOT NULL DEFAULT 1
+);
+
+-- 单行计数器：battles 总量由触发器精确维护，避免每轮全表 COUNT。
+CREATE TABLE IF NOT EXISTS meta (
+    k TEXT PRIMARY KEY,
+    v INTEGER NOT NULL
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_battles_after_insert AFTER INSERT ON battles
+BEGIN
+    UPDATE meta SET v = v + 1 WHERE k = 'battles';
+    INSERT OR IGNORE INTO battle_maps (map_name) VALUES (NEW.map_name);
+END;
 
 CREATE INDEX IF NOT EXISTS idx_players_last_crawled ON players (last_crawled_at);
 CREATE INDEX IF NOT EXISTS idx_battles_map ON battles (map_name);
@@ -121,6 +152,40 @@ pub enum IngestOutcome {
 /// 没有这个窗口时，只要「玩家总数 < 单轮 limit」，每轮都会重扫同一批人，
 /// 重复率会接近 100%。
 pub const DEFAULT_CRAWL_REFRESH_SECS: i64 = 6 * 3600;
+/// 高段位玩家的默认刷新间隔：1 小时。
+pub const DEFAULT_HOT_REFRESH_SECS: i64 = 3600;
+/// 高段位门槛，默认 19（大师 I）。
+pub const DEFAULT_HOT_TIER: i64 = 19;
+/// 连续无产出时刷新间隔的退避上限（倍数）。8 表示最慢 9×基准间隔：
+/// 6h 基准最慢约 54h 回访一次，仍能召回掉段/回坑的玩家。
+pub const DEFAULT_MAX_MISS: i64 = 8;
+
+/// 每个玩家的调度参数。
+///
+/// 刷新窗口不再是「本轮进程的全局变量」，而是写进 `players.next_due_at`：
+/// 高段位玩家按 `hot_secs` 回访，其余按 `base_secs`，连续无产出再成倍退避。
+#[derive(Debug, Clone, Copy)]
+pub struct Schedule {
+    /// 常规玩家的刷新间隔（秒）。
+    pub base_secs: i64,
+    /// 段位 >= `hot_tier` 的玩家刷新间隔（秒）。
+    pub hot_secs: i64,
+    /// 高段位门槛（1~22）。
+    pub hot_tier: i64,
+    /// 连续无产出/404 的退避倍数上限。
+    pub max_miss: i64,
+}
+
+impl Default for Schedule {
+    fn default() -> Self {
+        Self {
+            base_secs: DEFAULT_CRAWL_REFRESH_SECS,
+            hot_secs: DEFAULT_HOT_REFRESH_SECS,
+            hot_tier: DEFAULT_HOT_TIER,
+            max_miss: DEFAULT_MAX_MISS,
+        }
+    }
+}
 
 /// 数据库统计信息。
 #[derive(Debug, Clone, Copy, Default)]
@@ -128,17 +193,23 @@ pub struct DbStats {
     pub players: i64,
     /// 从未成功抓取过（`last_crawled_at = 0`）的玩家数。
     pub pending_players: i64,
-    /// 本轮真正可抓取的数量：从未抓取，或距上次抓取已超过刷新间隔。
+    /// 本轮真正可抓取的数量：`next_due_at <= now`。
     pub due_players: i64,
     pub battles: i64,
     pub maps: i64,
+    /// 累计 404 过的 tag 数（观测用，见 `dead_tags` 表）。
+    pub dead_tags: i64,
 }
 
 /// SQLite 连接封装。
 pub struct Db {
     conn: Connection,
-    /// 已抓取玩家重新排队的间隔（秒），见 [`DEFAULT_CRAWL_REFRESH_SECS`]。
-    crawl_refresh_secs: i64,
+    /// 调度参数，见 [`Schedule`]。
+    schedule: Schedule,
+    /// 是否处于显式批量事务中（内部方法据此避免嵌套 BEGIN）。
+    in_batch: bool,
+    /// 刚 ALTER 出 `next_due_at` 列，还需要按真实窗口回填一次。
+    needs_due_backfill: bool,
 }
 
 impl Db {
@@ -170,20 +241,112 @@ impl Db {
         conn.busy_timeout(Duration::from_secs(5))
             .context("设置 busy_timeout 失败")?;
         conn.execute_batch(SCHEMA).context("初始化表结构失败")?;
+        // 老库升级：CREATE TABLE IF NOT EXISTS 不会补列，只能 ALTER。
+        let added_due = Self::ensure_column(
+            &conn,
+            "players",
+            "next_due_at",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        Self::ensure_column(&conn, "players", "miss", "INTEGER NOT NULL DEFAULT 0")?;
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_players_due ON players (next_due_at);")
+            .context("创建 next_due_at 索引失败")?;
+        Self::init_counters(&conn)?;
         Ok(Self {
             conn,
-            crawl_refresh_secs: DEFAULT_CRAWL_REFRESH_SECS,
+            schedule: Schedule::default(),
+            in_batch: false,
+            needs_due_backfill: added_due,
         })
     }
 
-    /// 调整「已抓取玩家重新排队」的间隔（秒）。传 0 表示下一轮就可以重抓。
-    pub fn set_crawl_refresh_secs(&mut self, secs: i64) {
-        self.crawl_refresh_secs = secs.max(0);
+    /// 缺列时补一列，返回是否真的 ALTER 过。
+    fn ensure_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<bool> {
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let names: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<_>>()?;
+        if names.iter().any(|name| name == column) {
+            return Ok(false);
+        }
+        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl};"))
+            .with_context(|| format!("为 {table} 补列 {column} 失败"))?;
+        Ok(true)
     }
 
-    /// 当前的重新排队间隔（秒）。
-    pub fn crawl_refresh_secs(&self) -> i64 {
-        self.crawl_refresh_secs
+    /// 初始化计数器。只在 `meta` 还没有 `battles` 行时做一次全表 COUNT。
+    fn init_counters(conn: &Connection) -> Result<()> {
+        let seeded: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM meta WHERE k = 'battles'",
+            [],
+            |row| row.get(0),
+        )?;
+        if seeded > 0 {
+            return Ok(());
+        }
+        conn.execute(
+            "INSERT OR IGNORE INTO meta (k, v) VALUES ('battles', (SELECT COUNT(*) FROM battles))",
+            [],
+        )
+        .context("初始化 battles 计数失败")?;
+        conn.execute_batch(
+            "INSERT OR IGNORE INTO battle_maps (map_name) SELECT DISTINCT map_name FROM battles;",
+        )
+        .context("初始化地图字典失败")?;
+        Ok(())
+    }
+
+    /// 设置调度参数。老库第一次调用时按真实窗口回填 `next_due_at`，
+    /// 保证升级瞬间的「到期集合」和旧口径一致（约 6h 前的玩家），不会突然全量到期。
+    pub fn set_schedule(&mut self, schedule: Schedule) -> Result<()> {
+        self.schedule = Schedule {
+            base_secs: schedule.base_secs.max(0),
+            hot_secs: schedule.hot_secs.max(0),
+            hot_tier: schedule.hot_tier,
+            max_miss: schedule.max_miss.max(0),
+        };
+        if self.needs_due_backfill {
+            self.conn
+                .execute(
+                    "UPDATE players SET next_due_at = CASE
+                         WHEN last_crawled_at = 0 THEN 0
+                         WHEN tier >= ?1 THEN last_crawled_at + ?2
+                         ELSE last_crawled_at + ?3
+                     END",
+                    params![self.schedule.hot_tier, self.schedule.hot_secs, self.schedule.base_secs],
+                )
+                .context("回填 next_due_at 失败")?;
+            self.needs_due_backfill = false;
+        }
+        Ok(())
+    }
+
+    /// 当前调度参数。
+    pub fn schedule(&self) -> Schedule {
+        self.schedule
+    }
+
+    /// 开启批量事务。已在内层时为空操作，便于调用方无脑包一层。
+    pub fn begin_batch(&mut self) -> Result<()> {
+        if !self.in_batch {
+            self.conn.execute_batch("BEGIN")?;
+            self.in_batch = true;
+        }
+        Ok(())
+    }
+
+    /// 提交批量事务（未开启时为空操作）。
+    pub fn commit_batch(&mut self) -> Result<()> {
+        if self.in_batch {
+            self.conn.execute_batch("COMMIT")?;
+            self.in_batch = false;
+        }
+        Ok(())
+    }
+
+    /// 是否处于批量事务中。
+    pub fn in_batch(&self) -> bool {
+        self.in_batch
     }
 
     /// 直接访问底层连接（测试用）。
@@ -197,23 +360,42 @@ impl Db {
     // -----------------------------------------------------------------------
 
     /// 插入玩家（已存在则忽略），返回新增条数。
+    ///
+    /// 处于批量事务中时不再自开事务，直接复用外层的事务。
     pub fn enqueue_players<'a, I>(&mut self, tags: I) -> Result<usize>
     where
         I: IntoIterator<Item = &'a str>,
     {
-        let tx = self.conn.transaction()?;
-        let mut inserted = 0usize;
-        {
-            let mut stmt = tx.prepare("INSERT OR IGNORE INTO players (tag, tier, last_crawled_at) VALUES (?1, 0, 0)")?;
-            for tag in tags {
-                let tag = normalize_tag(tag);
-                if tag.is_empty() {
-                    continue;
-                }
+        const SQL: &str =
+            "INSERT OR IGNORE INTO players (tag, tier, last_crawled_at) VALUES (?1, 0, 0)";
+        let tags: Vec<String> = tags
+            .into_iter()
+            .map(normalize_tag)
+            .filter(|tag| !tag.is_empty())
+            .collect();
+        if tags.is_empty() {
+            return Ok(0);
+        }
+
+        let inserted = if self.in_batch {
+            let mut stmt = self.conn.prepare(SQL)?;
+            let mut inserted = 0usize;
+            for tag in &tags {
                 inserted += stmt.execute(params![tag])?;
             }
-        }
-        tx.commit()?;
+            inserted
+        } else {
+            let tx = self.conn.transaction()?;
+            let mut inserted = 0usize;
+            {
+                let mut stmt = tx.prepare(SQL)?;
+                for tag in &tags {
+                    inserted += stmt.execute(params![tag])?;
+                }
+            }
+            tx.commit()?;
+            inserted
+        };
         Ok(inserted)
     }
 
@@ -230,30 +412,28 @@ impl Db {
         Ok(())
     }
 
-    /// 按「最该抓」的顺序取出本轮玩家。
+    /// 取出本轮最该抓的玩家。
     ///
-    /// 排序键第一位**必须是** `last_crawled_at`：从未抓取（值为 0）的最先，然后按
-    /// 上次抓取时间从旧到新；段位只用于同时间戳内部的次序（`tier DESC`）。
+    /// 排序键是 `next_due_at`（每个玩家自己的下次到期时间），而不是进程级的
+    /// 全局刷新窗口：高段位玩家由 [`Schedule::hot_secs`] 决定 1h 回访，
+    /// 连续无产出的玩家按 `miss` 成倍退避。因此不需要「热玩家轮 / 常规轮」
+    /// 交替，一个队列就能同时表达两种节奏。
     ///
-    /// 一旦把 `tier` 放在首位（旧实现就是 `ORDER BY tier DESC, last_crawled_at ASC`），
-    /// 高段位玩家会**永久**占住队头：他们被抓完后时间戳只是变大，`tier` 依旧最高，
-    /// 于是每轮都重新拉取同一批人（含 404 死号），新入队的 0 段位玩家永远轮不到，
-    /// `待抓取` 自然也不会下降。
-    ///
-    /// 只有「从未抓取」或「距上次抓取已超过刷新间隔」的玩家才会入队；整个队列都在
-    /// 刷新窗口内时返回空，由调用方决定是等待还是先 seed。
+    /// `next_due_at = 0` 表示从未抓取，永远排最前；段位只用于同一到期时刻
+    /// 内部的次序（`tier DESC`）。把 `tier` 放在首位会让高段位玩家永久占住
+    /// 队头，这正是旧实现 `ORDER BY tier DESC, last_crawled_at ASC` 的病根。
     pub fn next_crawl_batch(&self, limit: usize) -> Result<Vec<String>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let cutoff = Utc::now().timestamp() - self.crawl_refresh_secs;
+        let now = Utc::now().timestamp();
         let mut stmt = self.conn.prepare(
             "SELECT tag FROM players
-              WHERE last_crawled_at = 0 OR last_crawled_at <= ?2
-              ORDER BY last_crawled_at ASC, tier DESC, tag ASC
+              WHERE next_due_at <= ?2
+              ORDER BY next_due_at ASC, tier DESC, tag ASC
               LIMIT ?1",
         )?;
-        let rows = stmt.query_map(params![limit as i64, cutoff], |row| row.get::<_, String>(0))?;
+        let rows = stmt.query_map(params![limit as i64, now], |row| row.get::<_, String>(0))?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);
@@ -263,21 +443,20 @@ impl Db {
 
     /// 热玩家批次：只从段位 >= `min_tier` 的玩家中取到期者。
     ///
-    /// 与 [`Self::next_crawl_batch`] 共用刷新窗口，只是额外按段位过滤。
-    /// 调用方通常会把窗口调短（如 60 分钟），用于新英雄上线后快速刷新
-    /// 高段位活跃玩家；`battle_hash` 去重保证重复抓不会重复入库。
+    /// 窗口依旧由每个玩家自己的 `next_due_at` 决定（高段位默认 1h），
+    /// 这里只是额外按段位过滤，供手工 `--hot` 调用；常驻循环里不再需要它。
     pub fn next_hot_batch(&self, limit: usize, min_tier: i64) -> Result<Vec<String>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let cutoff = Utc::now().timestamp() - self.crawl_refresh_secs;
+        let now = Utc::now().timestamp();
         let mut stmt = self.conn.prepare(
             "SELECT tag FROM players
-              WHERE tier >= ?3 AND (last_crawled_at = 0 OR last_crawled_at <= ?2)
-              ORDER BY last_crawled_at ASC, tier DESC, tag ASC
+              WHERE tier >= ?3 AND next_due_at <= ?2
+              ORDER BY next_due_at ASC, tier DESC, tag ASC
               LIMIT ?1",
         )?;
-        let rows = stmt.query_map(params![limit as i64, cutoff, min_tier], |row| {
+        let rows = stmt.query_map(params![limit as i64, now, min_tier], |row| {
             row.get::<_, String>(0)
         })?;
         let mut out = Vec::new();
@@ -287,29 +466,69 @@ impl Db {
         Ok(out)
     }
 
-    /// 标记玩家最近一次抓取时间（Unix 秒）。
+    /// 标记玩家最近一次抓取，并算出下次到期时间。
     ///
     /// 单条 UPDATE，语句级原子。**所有拿到 HTTP 响应的结局都必须调用它**——
     /// 2xx（含 battlelog 为空、全被过滤、全重复）、404 不存在、4xx 被拒都算
     /// 「这个 Tag 已经问过了」；只有超时 / 429 / 5xx 这类临时失败才保留待重试。
     ///
+    /// `new_battles` 是本轮该玩家贡献的新对局数：
+    /// * `> 0` 说明还在打，`miss` 归零，下次按基准窗口回访；
+    /// * `= 0`（含 404）说明沉默，`miss + 1`，间隔成倍拉长，上限 `max_miss`。
+    ///
+    /// 用退避而不是踢出队列，是为了保留召回：玩家掉段后打回来、
+    /// 或者重新活跃，最多 `(max_miss + 1) × 基准` 就会被重新捡起来。
+    ///
     /// 精确匹配失败时按大小写兜底再试一次：历史版本可能写入过非规范 Tag，
     /// 若这里静默更新 0 行，该玩家就会永远留在队头被反复拉取。
-    pub fn mark_crawled(&mut self, tag: &str, ts: i64) -> Result<()> {
+    pub fn mark_crawled(&mut self, tag: &str, ts: i64, new_battles: usize) -> Result<()> {
+        const SET: &str = "UPDATE players SET
+                last_crawled_at = ?2,
+                miss = CASE WHEN ?3 > 0 THEN 0 ELSE MIN(miss + 1, ?4) END,
+                next_due_at = ?2 + (CASE WHEN tier >= ?5 THEN ?6 ELSE ?7 END)
+                             * (1 + CASE WHEN ?3 > 0 THEN 0 ELSE MIN(miss + 1, ?4) END)
+             WHERE ";
         let tag = normalize_tag(tag);
-        let mut changed = self.conn.execute(
-            "UPDATE players SET last_crawled_at = ?2 WHERE tag = ?1",
-            params![tag, ts],
-        )?;
+        let sched = self.schedule;
+        let values = params![
+            tag,
+            ts,
+            new_battles as i64,
+            sched.max_miss,
+            sched.hot_tier,
+            sched.hot_secs,
+            sched.base_secs
+        ];
+        let mut changed = self
+            .conn
+            .execute(&format!("{SET}tag = ?1"), values)?;
         if changed == 0 {
-            changed = self.conn.execute(
-                "UPDATE players SET last_crawled_at = ?2 WHERE UPPER(tag) = UPPER(?1)",
-                params![tag, ts],
-            )?;
+            changed = self
+                .conn
+                .execute(&format!("{SET}UPPER(tag) = UPPER(?1)"), values)?;
         }
         if changed == 0 {
             warn!(tag = %tag, "玩家不在抓取队列中，时间戳未写入");
         }
+        Ok(())
+    }
+
+    /// 记录一次 404（玩家不存在），供事后分析死号构成。
+    ///
+    /// 顺手把这个 tag 在 `players` 里的最后已知段位抄过来：如果 404 的号
+    /// 明显扎堆在 19~22 段，那更可能是封号（排位操纵/代打），而不是随机删号。
+    /// 只写观测表，不影响调度。
+    pub fn record_dead_tag(&mut self, tag: &str, ts: i64) -> Result<()> {
+        let tag = normalize_tag(tag);
+        self.conn.execute(
+            "INSERT INTO dead_tags (tag, last_tier, first_seen_at, last_seen_at, hits)
+             SELECT tag, tier, ?2, ?2, 1 FROM players WHERE UPPER(tag) = UPPER(?1)
+             ON CONFLICT(tag) DO UPDATE SET
+                 last_tier     = excluded.last_tier,
+                 last_seen_at  = excluded.last_seen_at,
+                 hits          = hits + 1",
+            params![tag, ts],
+        )?;
         Ok(())
     }
 
@@ -482,17 +701,23 @@ impl Db {
         Ok(changed > 0)
     }
 
-    /// 回填英雄名称字典。
+    /// 回填英雄名称字典（批量事务中复用外层事务）。
     pub fn upsert_brawler_names(&mut self, names: &[(i64, String)]) -> Result<()> {
         if names.is_empty() {
             return Ok(());
         }
+        const SQL: &str = "INSERT INTO brawlers (id, name) VALUES (?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name";
+        if self.in_batch {
+            let mut stmt = self.conn.prepare(SQL)?;
+            for (id, name) in names {
+                stmt.execute(params![id, name])?;
+            }
+            return Ok(());
+        }
         let tx = self.conn.transaction()?;
         {
-            let mut stmt = tx.prepare(
-                "INSERT INTO brawlers (id, name) VALUES (?1, ?2)
-                 ON CONFLICT(id) DO UPDATE SET name = excluded.name",
-            )?;
+            let mut stmt = tx.prepare(SQL)?;
             for (id, name) in names {
                 stmt.execute(params![id, name])?;
             }
@@ -537,29 +762,35 @@ impl Db {
     /// * `due_players` = 与 [`Self::next_crawl_batch`] 完全相同的口径，
     ///   用于判断「本轮到底还有没有人可抓」。
     pub fn stats(&self) -> Result<DbStats> {
-        let cutoff = Utc::now().timestamp() - self.crawl_refresh_secs;
         let count = |sql: &str| -> Result<i64> {
             let v: i64 = self.conn.query_row(sql, [], |r| r.get(0))?;
             Ok(v)
         };
         let due_players: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM players WHERE last_crawled_at = 0 OR last_crawled_at <= ?1",
-            params![cutoff],
+            "SELECT COUNT(*) FROM players WHERE next_due_at <= ?1",
+            params![Utc::now().timestamp()],
             |r| r.get(0),
         )?;
         Ok(DbStats {
             players: count("SELECT COUNT(*) FROM players")?,
             pending_players: count("SELECT COUNT(*) FROM players WHERE last_crawled_at = 0")?,
             due_players,
-            battles: count("SELECT COUNT(*) FROM battles")?,
-            maps: count("SELECT COUNT(DISTINCT map_name) FROM battles")?,
+            // 由触发器维护，不再每轮扫 1000 万行。
+            battles: count("SELECT v FROM meta WHERE k = 'battles'")?,
+            maps: count("SELECT COUNT(*) FROM battle_maps")?,
+            dead_tags: count("SELECT COUNT(*) FROM dead_tags")?,
         })
     }
 
     /// 清空所有业务数据（`mock` 重建场景使用）。
     pub fn clear(&mut self) -> Result<()> {
         self.conn
-            .execute_batch("DELETE FROM battles; DELETE FROM brawlers;")
+            .execute_batch(
+                "DELETE FROM battles;
+                 DELETE FROM brawlers;
+                 DELETE FROM battle_maps;
+                 UPDATE meta SET v = 0 WHERE k = 'battles';",
+            )
             .context("清空数据失败")?;
         Ok(())
     }
@@ -919,8 +1150,8 @@ mod tests {
     fn crawl_queue_prefers_least_recently_crawled() {
         let mut db = Db::open_in_memory().unwrap();
         db.enqueue_players(["#A", "#B", "#C"]).unwrap();
-        db.mark_crawled("#A", 1_000).unwrap();
-        db.mark_crawled("#B", 500).unwrap();
+        db.mark_crawled("#A", 1_000, 0).unwrap();
+        db.mark_crawled("#B", 500, 0).unwrap();
 
         let batch = db.next_crawl_batch(2).unwrap();
         assert_eq!(batch, vec!["#C".to_string(), "#B".to_string()]);
@@ -936,7 +1167,7 @@ mod tests {
         let mut db = Db::open_in_memory().unwrap();
         db.enqueue_players(["#PRO", "#NEW"]).unwrap();
         db.set_player_tier("#PRO", 22).unwrap();
-        db.mark_crawled("#PRO", Utc::now().timestamp()).unwrap();
+        db.mark_crawled("#PRO", Utc::now().timestamp(), 2).unwrap();
 
         assert_eq!(
             db.next_crawl_batch(10).unwrap(),
@@ -951,8 +1182,8 @@ mod tests {
         let mut db = Db::open_in_memory().unwrap();
         db.enqueue_players(["#A", "#B"]).unwrap();
         let now = Utc::now().timestamp();
-        db.mark_crawled("#A", now).unwrap();
-        db.mark_crawled("#B", now).unwrap();
+        db.mark_crawled("#A", now, 1).unwrap();
+        db.mark_crawled("#B", now, 1).unwrap();
 
         assert!(
             db.next_crawl_batch(10).unwrap().is_empty(),
@@ -967,22 +1198,75 @@ mod tests {
         let mut db = Db::open_in_memory().unwrap();
         db.enqueue_players(["#FRESH", "#OLD", "#OLDER"]).unwrap();
         let now = Utc::now().timestamp();
-        db.mark_crawled("#FRESH", now - 60).unwrap();
-        db.mark_crawled("#OLD", now - 7 * 3600).unwrap();
-        db.mark_crawled("#OLDER", now - 9 * 3600).unwrap();
+        db.mark_crawled("#FRESH", now - 60, 1).unwrap();
+        db.mark_crawled("#OLD", now - 7 * 3600, 1).unwrap();
+        db.mark_crawled("#OLDER", now - 9 * 3600, 1).unwrap();
 
         assert_eq!(
             db.next_crawl_batch(10).unwrap(),
             vec!["#OLDER".to_string(), "#OLD".to_string()],
             "只有超过刷新间隔（默认 6h）的玩家才会回来，且更旧的优先"
         );
+    }
 
-        // 间隔调成 0 后三者都到期，仍然按最久未抓优先
-        db.set_crawl_refresh_secs(0);
-        assert_eq!(
-            db.next_crawl_batch(10).unwrap(),
-            vec!["#OLDER".to_string(), "#OLD".to_string(), "#FRESH".to_string()]
-        );
+    /// 连续没有新对局的玩家按倍数退避，一旦重新产出立刻回到基准窗口。
+    #[test]
+    fn silent_players_back_off_and_recover() {
+        let mut db = Db::open_in_memory().unwrap();
+        db.enqueue_players(["#SILENT"]).unwrap();
+        let now = Utc::now().timestamp();
+        let next_due = |db: &Db| -> i64 {
+            db.connection()
+                .query_row("SELECT next_due_at FROM players WHERE tag = '#SILENT'", [], |r| {
+                    r.get(0)
+                })
+                .unwrap()
+        };
+
+        db.mark_crawled("#SILENT", now, 0).unwrap();
+        assert_eq!(next_due(&db), now + 2 * 6 * 3600, "第一次沉默：2× 基准窗口");
+
+        db.mark_crawled("#SILENT", now, 0).unwrap();
+        assert_eq!(next_due(&db), now + 3 * 6 * 3600, "第二次沉默：3× 基准窗口");
+
+        db.mark_crawled("#SILENT", now, 4).unwrap();
+        assert_eq!(next_due(&db), now + 6 * 3600, "有新对局后回到基准窗口");
+        let miss: i64 = db
+            .connection()
+            .query_row("SELECT miss FROM players WHERE tag = '#SILENT'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(miss, 0, "有产出要把 miss 归零");
+    }
+
+    /// 高段位玩家用更短的窗口，且同样参与退避。
+    #[test]
+    fn hot_tier_players_get_shorter_window() {
+        let mut db = Db::open_in_memory().unwrap();
+        db.enqueue_players(["#HOT", "#NORMAL"]).unwrap();
+        db.set_player_tier("#HOT", 20).unwrap();
+        db.set_player_tier("#NORMAL", 10).unwrap();
+        let now = Utc::now().timestamp();
+        db.mark_crawled("#HOT", now, 1).unwrap();
+        db.mark_crawled("#NORMAL", now, 1).unwrap();
+
+        let due: i64 = db
+            .connection()
+            .query_row(
+                "SELECT next_due_at FROM players WHERE tag = '#HOT'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(due, now + 3600, "段位 >= 19 默认 1h 回访");
+        let due: i64 = db
+            .connection()
+            .query_row(
+                "SELECT next_due_at FROM players WHERE tag = '#NORMAL'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(due, now + 6 * 3600, "常规玩家仍是 6h");
     }
 
     /// `待抓取` 口径必须真实反映「还没问过的 Tag」，抓完要下降。
@@ -994,7 +1278,7 @@ mod tests {
         let before = db.stats().unwrap();
         assert_eq!((before.pending_players, before.due_players), (3, 3));
 
-        db.mark_crawled("#A", Utc::now().timestamp()).unwrap();
+        db.mark_crawled("#A", Utc::now().timestamp(), 0).unwrap();
         let after = db.stats().unwrap();
         assert_eq!(after.pending_players, 2, "抓过的玩家不再计入待抓取");
         assert_eq!(after.due_players, 2, "刷新窗口内也不再计入本轮可抓");
@@ -1011,9 +1295,34 @@ mod tests {
         // 第一轮：死号段位最高，排第一
         assert_eq!(db.next_crawl_batch(1).unwrap(), vec!["#DEAD".to_string()]);
         // 404 之后必须标记
-        db.mark_crawled("#DEAD", Utc::now().timestamp()).unwrap();
+        db.mark_crawled("#DEAD", Utc::now().timestamp(), 0).unwrap();
         // 第二轮：轮到另一个玩家，而不是再问一次死号
         assert_eq!(db.next_crawl_batch(1).unwrap(), vec!["#ALIVE".to_string()]);
+    }
+
+    /// 404 死号会被单独存档，段位取自 players 里的最后已知值。
+    #[test]
+    fn dead_tags_are_archived_with_last_known_tier() {
+        let mut db = Db::open_in_memory().unwrap();
+        db.enqueue_players(["#DEAD"]).unwrap();
+        db.set_player_tier("#DEAD", 21).unwrap();
+
+        db.record_dead_tag("#dead", 1_000).unwrap();
+        db.record_dead_tag("#DEAD", 2_000).unwrap();
+
+        let (tag, tier, hits, first, last): (String, i64, i64, i64, i64) = db
+            .connection()
+            .query_row(
+                "SELECT tag, last_tier, hits, first_seen_at, last_seen_at FROM dead_tags",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(tag, "#DEAD", "大小写不同也要归到同一行");
+        assert_eq!(tier, 21, "记录最后已知段位");
+        assert_eq!(hits, 2, "重复 404 只累加 hits");
+        assert_eq!((first, last), (1_000, 2_000));
+        assert_eq!(db.stats().unwrap().dead_tags, 1);
     }
 
     /// 历史数据里可能存在非规范大小写的 Tag，标记必须照样生效。
@@ -1027,7 +1336,7 @@ mod tests {
             )
             .unwrap();
 
-        db.mark_crawled("#LEGACYTAG", 1_700_000_000).unwrap();
+        db.mark_crawled("#LEGACYTAG", 1_700_000_000, 1).unwrap();
         let ts: i64 = db
             .connection()
             .query_row(
